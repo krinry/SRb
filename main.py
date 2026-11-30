@@ -1,13 +1,16 @@
 import asyncio
-try:
-    asyncio.get_event_loop()
-except RuntimeError:
-    asyncio.set_event_loop(asyncio.new_event_loop())
 import asyncio
 try:
     asyncio.get_event_loop()
 except RuntimeError:
     asyncio.set_event_loop(asyncio.new_event_loop())
+
+import asyncio
+try:
+    asyncio.get_event_loop()
+except RuntimeError:
+    asyncio.set_event_loop(asyncio.new_event_loop())
+
 import os
 import re
 import logging
@@ -15,6 +18,8 @@ import datetime
 import asyncio
 import uuid
 import ffmpeg
+import shlex
+import subprocess
 from hachoir.parser import createParser
 from hachoir.metadata import extractMetadata
 from pyrogram import Client, filters, types
@@ -26,11 +31,15 @@ from pyrogram.errors import FloodWait, MessageNotModified
 import time
 from database import Database
 import yt_helper
+
 from config import (
     API_ID, API_HASH, BOT_TOKEN, ADMINS, PAID_USERS,
     DEFAULT_UPLOAD_MODE, DEFAULT_SPLIT_SETTING, DEFAULT_FORMAT,
     CONTACT_ADMIN, MAX_FILE_SIZE, DOWNLOAD_PATH, TASKS
 )
+
+# DUMP CHANNEL
+DUMP_CHAT_ID = -1002627919828
 
 # Configure logging
 logging.basicConfig(
@@ -262,7 +271,8 @@ async def help_command(client, message):
        
         "/clearthumbnail - Remove custom thumbnail\n"
         "/caption - Set custom caption (Send with your caption text)\n"
-        "/clearcaption - Remove custom caption\n\n"
+        "/clearcaption - Remove custom caption\n"
+        "/record <m3u8_url> <HH:MM:SS> - Record M3U8 (Admins/Paid only)\n\n"
         "Just Send Thumbnail to save it\n\n"
         "**How to use:**\n"
         "Simply send a valid URL, and I'll fetch the available formats for you to download.",
@@ -839,6 +849,237 @@ async def url_handler(client, message):
 
 
 
+
+# ---------------------------------------------------------------------------
+# /record <m3u8_url> <HH:MM:SS>
+# Recording is available ONLY to admins and active paid users.
+# Example: /record https://example.com/live/index.m3u8 00:00:10
+# ---------------------------------------------------------------------------
+
+def parse_record_duration(value):
+    """Parse HH:MM:SS, MM:SS, or seconds into a positive duration."""
+    value = value.strip()
+    if value.isdigit():
+        seconds = int(value)
+    else:
+        parts = value.split(":")
+        if len(parts) not in (2, 3) or not all(p.isdigit() for p in parts):
+            raise ValueError("Use HH:MM:SS, MM:SS, or seconds.")
+        nums = [int(p) for p in parts]
+        if len(nums) == 3:
+            hours, minutes, secs = nums
+            if minutes > 59 or secs > 59:
+                raise ValueError("Invalid time. Use HH:MM:SS.")
+            seconds = hours * 3600 + minutes * 60 + secs
+        else:
+            minutes, secs = nums
+            if secs > 59:
+                raise ValueError("Invalid time. Use MM:SS.")
+            seconds = minutes * 60 + secs
+
+    if seconds <= 0:
+        raise ValueError("Recording duration must be greater than zero.")
+    if seconds > 6 * 60 * 60:
+        raise ValueError("Maximum recording duration is 06:00:00.")
+    return seconds
+
+
+@app.on_message(filters.command("record") & filters.private)
+async def record_m3u8_command(client, message):
+    user_id = message.from_user.id
+
+    # Admins always have access. Other users need an active paid subscription.
+    try:
+        user_data = await db.get_user(user_id)
+        if not user_data:
+            await db.add_user(user_id, message.from_user.username)
+            user_data = await db.get_user(user_id) or {}
+    except Exception:
+        logger.exception("Could not read user access data for /record")
+        await message.reply_text("❌ Could not verify your account. Please try again.")
+        return
+
+    is_admin = user_id in ADMINS
+    is_paid = bool(user_data.get("is_paid", False)) or user_id in PAID_USERS
+
+    # Accept datetime or ISO date strings; handle timezone-aware values safely.
+    expiry = user_data.get("paid_expiry")
+    if is_paid and expiry:
+        try:
+            if isinstance(expiry, str):
+                expiry = datetime.datetime.fromisoformat(
+                    expiry.replace("Z", "+00:00")
+                )
+            now = datetime.datetime.now(
+                expiry.tzinfo if getattr(expiry, "tzinfo", None) else None
+            )
+            if expiry <= now:
+                is_paid = False
+        except (TypeError, ValueError):
+            logger.warning("Unrecognized paid_expiry value for user %s: %r", user_id, expiry)
+
+    if not (is_admin or is_paid):
+        await message.reply_text(
+            "⛔ **Access Denied!**\n\n"
+            "The /record command is available only to Admins and Paid Users."
+        )
+        return
+
+    if len(message.command) != 3:
+        await message.reply_text(
+            "**Usage:**\n"
+            "`/record <m3u8_url> <HH:MM:SS>`\n\n"
+            "**Example:**\n"
+            "`/record https://example.com/live/index.m3u8 00:10:00`"
+        )
+        return
+
+    stream_url = message.command[1].strip()
+    try:
+        record_seconds = parse_record_duration(message.command[2])
+    except ValueError as exc:
+        await message.reply_text(f"❌ {exc}")
+        return
+
+    if not re.match(r"^https?://", stream_url, re.IGNORECASE):
+        await message.reply_text("❌ Please provide a valid HTTP/HTTPS M3U8 URL.")
+        return
+
+    # Use a separate key so this recording does not collide with URL download IDs.
+    record_key = f"record:{user_id}"
+    if record_key in active_downloads or user_id in active_downloads:
+        await message.reply_text("⚠️ You already have an active download/recording. Please wait.")
+        return
+
+    record_id = str(uuid.uuid4())
+    output_dir = os.path.join(DOWNLOAD_PATH, "recordings")
+    os.makedirs(output_dir, exist_ok=True)
+
+    # Matroska accepts a wider range of live-stream codecs when stream-copying.
+    output_path = os.path.join(
+        output_dir, f"record_{user_id}_{record_id[:8]}.mkv"
+    )
+
+    status = await message.reply_text(
+        "🔴 **Recording started**\n\n"
+        f"⏱️ Duration: `{message.command[2]}`\n"
+        "Please wait while the M3U8 stream is recorded..."
+    )
+
+    cancel_event = asyncio.Event()
+    active_downloads[record_key] = cancel_event
+
+    try:
+        def run_ffmpeg_recording():
+            command = [
+                "ffmpeg",
+                "-y",
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-reconnect", "1",
+                "-reconnect_streamed", "1",
+                "-reconnect_delay_max", "5",
+                "-rw_timeout", "20000000",
+                "-i", stream_url,
+                "-t", str(record_seconds),
+                "-map", "0:v?",
+                "-map", "0:a?",
+                "-c", "copy",
+                "-avoid_negative_ts", "make_zero",
+                output_path,
+            ]
+            return subprocess.run(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=record_seconds + 300,
+                check=True,
+            )
+
+        await asyncio.to_thread(run_ffmpeg_recording)
+
+        if cancel_event.is_set():
+            await status.edit_text("⏹️ Recording cancelled.")
+            return
+
+        if not os.path.isfile(output_path) or os.path.getsize(output_path) < 1024:
+            await status.edit_text(
+                "❌ **Recording failed.**\n\n"
+                "The M3U8 stream may be offline, protected, or inaccessible."
+            )
+            return
+
+        file_size = os.path.getsize(output_path)
+        await status.edit_text(
+            "✅ **Recording complete!**\n\n"
+            f"📦 Size: {format_size(file_size)}\n"
+            "📤 Uploading to your chat and dump channel..."
+        )
+
+        metadata = await extract_video_metadata(output_path)
+        caption = (
+            "🎬 **M3U8 Recording**\n"
+            f"⏱️ Requested duration: {message.command[2]}\n"
+            f"👤 Recorded by: {message.from_user.mention}"
+        )
+
+        # The upload helper sends the file to the user and creates a dump backup.
+        await upload_file_with_progress(
+            client=client,
+            message=status,
+            file_path=output_path,
+            chat_id=user_id,
+            caption=caption,
+            upload_mode="video",
+            thumb=None,
+            duration=metadata.get("duration") or record_seconds,
+            width=metadata.get("width"),
+            height=metadata.get("height"),
+        )
+
+        await status.edit_text(
+            "✅ **Recording uploaded successfully!**\n\n"
+            f"📦 Size: {format_size(file_size)}\n"
+            "📁 Dump-channel backup was attempted."
+        )
+
+    except subprocess.TimeoutExpired:
+        logger.error("FFmpeg recording timed out for user %s", user_id)
+        await status.edit_text(
+            "❌ Recording timed out. Try a shorter duration or check the stream."
+        )
+    except subprocess.CalledProcessError as exc:
+        error_text = (exc.stderr or str(exc))[-1800:]
+        logger.error("M3U8 recording failed for user %s: %s", user_id, error_text)
+        await status.edit_text(
+            "❌ **Recording failed.**\n\n"
+            "FFmpeg could not read this stream. Check that the M3U8 link is live "
+            "and accessible, then try again.\n\n"
+            f"**FFmpeg:** `{error_text[-700:]}`"
+        )
+    except FileNotFoundError:
+        logger.exception("FFmpeg executable not found")
+        await status.edit_text(
+            "❌ FFmpeg is not installed or is not available in PATH. "
+            "Install FFmpeg and restart the bot."
+        )
+    except Exception as exc:
+        logger.exception("Unexpected /record error")
+        try:
+            await status.edit_text(f"❌ Recording/upload error: {str(exc)[:800]}")
+        except Exception:
+            pass
+    finally:
+        active_downloads.pop(record_key, None)
+        try:
+            if os.path.exists(output_path):
+                os.remove(output_path)
+        except Exception as cleanup_error:
+            logger.warning("Could not remove recording file: %s", cleanup_error)
+
+
 # Callback query handler
 @app.on_callback_query()
 async def callback_handler(client, callback_query):
@@ -981,7 +1222,8 @@ async def callback_handler(client, callback_query):
             
             "/clearthumbnail - Remove custom thumbnail\n"
             "/caption - Set custom caption (Send with your caption text)\n"
-            "/clearcaption - Remove custom caption\n\n"
+            "/clearcaption - Remove custom caption\n"
+            "/record <m3u8_url> <HH:MM:SS> - Record M3U8 (Admins/Paid only)\n\n"
             "Just Send Thumbnail to save thumbnail"
             "**How to use:**\n"
             "Simply send a valid URL, and I'll fetch the available formats for you to download.",
@@ -1473,7 +1715,20 @@ async def upload_file_with_progress(client, message, file_path, chat_id, caption
             if thumb:
                 video_args["thumb"] = thumb
                 
-            return await client.send_video(**video_args)
+            sent = await client.send_video(**video_args)
+
+            # Keep a backup copy in the dump channel as well as the user's chat.
+            if chat_id != DUMP_CHAT_ID:
+                dump_args = dict(video_args)
+                dump_args["chat_id"] = DUMP_CHAT_ID
+                dump_args.pop("progress", None)
+                try:
+                    await client.send_video(**dump_args)
+                    logger.info("Video backup uploaded to dump channel")
+                except Exception as dump_error:
+                    logger.error(f"Dump channel video upload failed: {dump_error}")
+
+            return sent
         else:
             document_args = {
                 "chat_id": chat_id,
@@ -1486,7 +1741,20 @@ async def upload_file_with_progress(client, message, file_path, chat_id, caption
             if thumb:
                 document_args["thumb"] = thumb
                 
-            return await client.send_document(**document_args)
+            sent = await client.send_document(**document_args)
+
+            # Keep a backup copy in the dump channel as well as the user's chat.
+            if chat_id != DUMP_CHAT_ID:
+                dump_args = dict(document_args)
+                dump_args["chat_id"] = DUMP_CHAT_ID
+                dump_args.pop("progress", None)
+                try:
+                    await client.send_document(**dump_args)
+                    logger.info("Document backup uploaded to dump channel")
+                except Exception as dump_error:
+                    logger.error(f"Dump channel document upload failed: {dump_error}")
+
+            return sent
     except Exception as e:
         logger.error(f"Upload error: {e}")
         # If thumb causes issues, retry without it
@@ -1500,42 +1768,46 @@ async def upload_file_with_progress(client, message, file_path, chat_id, caption
         raise
 
 
-    
+# Dump Channel Configuration
+# Use the configured dump channel already declared near the top of this file.
+DUMP_CHANNEL_ID = DUMP_CHAT_ID
+
+
 async def process_download(client, message, url, url_id, format_id, user_id, cancel_event):
     try:
         user_data = await db.get_user(user_id)
         if not user_data:
             await message.edit("❌ User data not found.")
             return
-        
-        # Update URL status
+
         await db.update_url_status(url_id, "downloading")
-        
+
         try:
             download_result = await yt_helper.download_video(
                 url=url,
                 format_id=format_id,
                 cancel_event=cancel_event
             )
+
             if cancel_event.is_set():
                 await message.edit("✖️ Download cancelled by user")
                 return
-                
+
             if not download_result["success"]:
-                await message.edit(f"❌ Download failed: {download_result.get('error', 'Unknown error')}")
+                await message.edit(
+                    f"❌ Download failed: {download_result.get('error', 'Unknown error')}"
+                )
                 return
-            
+
             file_path = download_result["file_path"]
             title = download_result["title"]
-            
-            # Update message to show processing
+
             await message.edit(
                 f"✅ **Download Complete!**\n\n"
                 f"**Title:** {title}\n"
                 f"📤 Processing upload..."
             )
-                        
-            # Get user preferences
+
             upload_mode = user_data.get("upload_mode", DEFAULT_UPLOAD_MODE)
             split_enabled = user_data.get("split_enabled", DEFAULT_SPLIT_SETTING)
             caption_enabled = user_data.get("caption_enabled", False)
@@ -1543,116 +1815,126 @@ async def process_download(client, message, url, url_id, format_id, user_id, can
             custom_thumbnail_file_id = user_data.get("thumbnail")
             generate_screenshots = user_data.get("generate_screenshots", False)
             generate_sample_video = user_data.get("generate_sample_video", False)
-            
-            # Check if file needs to be split
+
             file_size = os.path.getsize(file_path)
             file_paths = [file_path]
-            
-            # Extract original file metadata
-            original_metadata = {"width": None, "height": None, "duration": 0}
-            
-            if upload_mode == "video" and file_path.lower().endswith((".mp4", ".mkv", ".avi", ".webm")):
+
+            original_metadata = {
+                "width": None,
+                "height": None,
+                "duration": 0
+            }
+
+            if upload_mode == "video" and file_path.lower().endswith(
+                (".mp4", ".mkv", ".avi", ".webm")
+            ):
                 original_metadata = await extract_video_metadata(file_path)
-            
-            # Dictionary to store metadata for each part
+
             part_metadata = {}
-            
+
             if file_size > MAX_FILE_SIZE and split_enabled:
                 await message.edit(
                     f"📦 **Splitting file...**\n\n"
                     f"File size: {format_size(file_size)} exceeds Telegram limit.\n"
                     f"Splitting into smaller parts."
                 )
-                
+
                 file_paths = await yt_helper.split_file(file_path)
-                
-                # Calculate metadata for each part if we're dealing with video
+
                 if upload_mode == "video" and original_metadata["duration"] > 0:
-                    total_size = sum(os.path.getsize(path) for path in file_paths)
-                    
                     for i, part_path in enumerate(file_paths):
                         part_size = os.path.getsize(part_path)
-                        
-                        # First try to get accurate metadata
+
                         part_meta = await extract_video_metadata(part_path)
-                        
-                        # If we couldn't get accurate duration, estimate based on size proportion
+
                         if part_meta["duration"] == 0:
-                            # Proportion of file size to estimate duration
                             size_ratio = part_size / file_size
-                            estimated_duration = int(original_metadata["duration"] * size_ratio)
+                            estimated_duration = int(
+                                original_metadata["duration"] * size_ratio
+                            )
                             part_meta["duration"] = estimated_duration
-                        
-                        # Store metadata
+
                         part_metadata[part_path] = {
                             "duration": part_meta["duration"],
                             "width": part_meta["width"] or original_metadata["width"],
                             "height": part_meta["height"] or original_metadata["height"],
                             "size": part_size
                         }
-            
-            # Prepare base caption
+
             caption = f"**{title}**"
+
             if custom_caption:
                 caption = f"{caption}\n\n{custom_caption}"
-            
-            # Upload files
+
             uploaded_files = []
             generated_thumbnails = []
-            
-            # Download custom thumbnail if available
+            screenshots = []
+            sample_path = None
             custom_thumbnail_path = None
+
             if custom_thumbnail_file_id:
                 try:
                     await message.edit(
                         f"📤 **Preparing Upload...**\n\n"
                         f"Downloading custom thumbnail..."
                     )
-                    # Create a temporary file for the thumbnail
-                    thumb_dir = os.path.join(os.getcwd(), "downloads", "thumbnails")
+
+                    thumb_dir = os.path.join(
+                        os.getcwd(), "downloads", "thumbnails"
+                    )
                     os.makedirs(thumb_dir, exist_ok=True)
-                    custom_thumbnail_path = os.path.join(thumb_dir, f"thumb_{user_id}_{int(time.time())}.jpg")
-                    
-                    # Download the thumbnail using file_id
-                    await client.download_media(custom_thumbnail_file_id, custom_thumbnail_path)
-                    
-                    # Add to generated_thumbnails for later cleanup
+
+                    custom_thumbnail_path = os.path.join(
+                        thumb_dir,
+                        f"thumb_{user_id}_{int(time.time())}.jpg"
+                    )
+
+                    await client.download_media(
+                        custom_thumbnail_file_id,
+                        custom_thumbnail_path
+                    )
+
                     if os.path.exists(custom_thumbnail_path):
                         generated_thumbnails.append(custom_thumbnail_path)
+
                 except Exception as e:
                     logger.error(f"Failed to download custom thumbnail: {e}")
                     custom_thumbnail_path = None
-            
+
+            # Upload all main files
             for i, part_path in enumerate(file_paths):
-                # Get correct metadata for this part
+
                 width = original_metadata["width"]
                 height = original_metadata["height"]
                 duration = original_metadata["duration"]
                 part_size = os.path.getsize(part_path)
-                
-                # If this is a split part, use its specific metadata
+
                 if part_path in part_metadata:
                     width = part_metadata[part_path]["width"]
                     height = part_metadata[part_path]["height"]
                     duration = part_metadata[part_path]["duration"]
                     part_size = part_metadata[part_path]["size"]
-                
-                # Create part-specific caption
+
                 part_caption = caption
+
                 if len(file_paths) > 1:
-                    part_duration_str = format_time(duration) if duration else "Unknown"
+                    part_duration_str = (
+                        format_time(duration) if duration else "Unknown"
+                    )
                     part_size_str = format_size(part_size)
-                    part_caption = f"{caption}\n\n" \
-                                  f"Part {i+1}/{len(file_paths)}\n" \
-                                  f"Duration: {part_duration_str}\n" \
-                                  f"Size: {part_size_str}"
-                
-                # Determine which thumbnail to use
+
+                    part_caption = (
+                        f"{caption}\n\n"
+                        f"Part {i+1}/{len(file_paths)}\n"
+                        f"Duration: {part_duration_str}\n"
+                        f"Size: {part_size_str}"
+                    )
+
                 current_thumbnail = None
-                
+
                 if custom_thumbnail_path and os.path.exists(custom_thumbnail_path):
-                    # Use downloaded custom thumbnail if available
                     current_thumbnail = custom_thumbnail_path
+
                     await message.edit(
                         f"📤 **Starting Upload...**\n\n"
                         f"File: {os.path.basename(part_path)}\n"
@@ -1660,8 +1942,8 @@ async def process_download(client, message, url, url_id, format_id, user_id, can
                         f"Size: {format_size(part_size)}\n"
                         f"Using custom thumbnail"
                     )
+
                 else:
-                    # Generate unique thumbnail for each part
                     await message.edit(
                         f"📤 **Preparing Upload...**\n\n"
                         f"File: {os.path.basename(part_path)}\n"
@@ -1669,28 +1951,35 @@ async def process_download(client, message, url, url_id, format_id, user_id, can
                         f"Size: {format_size(part_size)}\n"
                         f"Generating unique thumbnail..."
                     )
-                    
+
                     if upload_mode == "video":
                         try:
-                            # Generate thumbnail from this specific part
-                            current_thumbnail = await yt_helper.generate_thumbnail(part_path)
+                            current_thumbnail = await yt_helper.generate_thumbnail(
+                                part_path
+                            )
+
                             if current_thumbnail and os.path.exists(current_thumbnail):
                                 generated_thumbnails.append(current_thumbnail)
                             else:
-                                logger.warning(f"Failed to generate thumbnail for part {i+1}, proceeding without it")
+                                logger.warning(
+                                    f"Failed to generate thumbnail for part {i+1}"
+                                )
+
                         except Exception as e:
-                            logger.error(f"Error generating thumbnail for part {i+1}: {e}")
-                
-                # Update status to uploading
+                            logger.error(
+                                f"Error generating thumbnail for part {i+1}: {e}"
+                            )
+
                 await message.edit(
                     f"📤 **Starting Upload...**\n\n"
                     f"File: {os.path.basename(part_path)}\n"
                     f"Part: {i+1}/{len(file_paths)}\n"
                     f"Size: {format_size(part_size)}"
                 )
-                
-                # Upload with progress using the current thumbnail
+
                 try:
+                    # Main user upload + Dump Channel backup
+                    # Dump backup is handled inside upload_file_with_progress.
                     sent_message = await upload_file_with_progress(
                         client=client,
                         message=message,
@@ -1703,27 +1992,31 @@ async def process_download(client, message, url, url_id, format_id, user_id, can
                         width=width,
                         height=height
                     )
-                    
+
                     uploaded_files.append(sent_message.id)
-                    
+
+                    logger.info(
+                        f"User and dump upload processed for part {i+1}"
+                    )
+
                 except Exception as e:
                     logger.error(f"Error uploading file: {e}")
+
                     await client.send_message(
                         chat_id=user_id,
                         text=f"❌ Error uploading part {i+1}: {str(e)}"
                     )
-            
-            # Generate and send screenshots if enabled
-            screenshots = []
+
+            # Generate and send screenshots
             if generate_screenshots and upload_mode == "video":
                 await message.edit("🖼️ **Generating screenshots...**")
-                
+
                 screenshots = await yt_helper.generate_screenshots(file_path) or []
-                
+
                 if screenshots:
-                    # Send screenshots as a media group
                     media_group = []
-                    for i, ss_path in enumerate(screenshots[:10]):  # Limit to 10 (Telegram media group limit)
+
+                    for i, ss_path in enumerate(screenshots[:10]):
                         if os.path.exists(ss_path):
                             media_group.append(
                                 types.InputMediaPhoto(
@@ -1731,43 +2024,77 @@ async def process_download(client, message, url, url_id, format_id, user_id, can
                                     caption=f"Screenshot {i+1}" if i == 0 else ""
                                 )
                             )
-                    
+
                     if media_group:
+                        # Send screenshots to user
                         await client.send_media_group(user_id, media_group)
-            
-            # Generate and send sample video if enabled
-            sample_path = None
+
+                        # Send screenshots to Dump Channel
+                        try:
+                            dump_media_group = []
+
+                            for i, ss_path in enumerate(screenshots[:10]):
+                                if os.path.exists(ss_path):
+                                    dump_media_group.append(
+                                        types.InputMediaPhoto(
+                                            media=ss_path,
+                                            caption=(
+                                                f"📸 {title}\nScreenshot {i+1}"
+                                                if i == 0 else ""
+                                            )
+                                        )
+                                    )
+
+                            if dump_media_group:
+                                await client.send_media_group(
+                                    DUMP_CHANNEL_ID,
+                                    dump_media_group
+                                )
+
+                            logger.info("Screenshots uploaded to Dump Channel")
+
+                        except Exception as dump_error:
+                            logger.error(
+                                f"Dump screenshots upload failed: {dump_error}"
+                            )
+
+            # Generate and send sample video
             if generate_sample_video and upload_mode == "video":
                 await message.edit("🎬 **Generating sample video...**")
-                
+
                 sample_path = await yt_helper.generate_sample_video(file_path)
-                
+
                 if sample_path and os.path.exists(sample_path):
-                    # Get sample video metadata
                     sample_metadata = await extract_video_metadata(sample_path)
-                    
-                    # If we couldn't extract sample metadata, use defaults with original dimensions
+
                     if sample_metadata["duration"] == 0:
-                        sample_metadata["duration"] = 20  # Default sample duration
+                        sample_metadata["duration"] = 20
+
                     if not sample_metadata["width"]:
                         sample_metadata["width"] = original_metadata["width"]
+
                     if not sample_metadata["height"]:
                         sample_metadata["height"] = original_metadata["height"]
-                    
-                    # Determine which thumbnail to use for sample video
+
                     sample_thumbnail = None
+
                     if custom_thumbnail_path and os.path.exists(custom_thumbnail_path):
-                        # Use the custom thumbnail for the sample video as well
                         sample_thumbnail = custom_thumbnail_path
                     else:
-                        # Generate a new thumbnail for the sample
                         try:
-                            sample_thumbnail = await yt_helper.generate_thumbnail(sample_path)
+                            sample_thumbnail = await yt_helper.generate_thumbnail(
+                                sample_path
+                            )
+
                             if sample_thumbnail and os.path.exists(sample_thumbnail):
                                 generated_thumbnails.append(sample_thumbnail)
+
                         except Exception as e:
-                            logger.error(f"Error generating thumbnail for sample video: {e}")
-                    
+                            logger.error(
+                                f"Error generating thumbnail for sample video: {e}"
+                            )
+
+                    # Sample video to user and Dump Channel
                     await upload_file_with_progress(
                         client=client,
                         message=message,
@@ -1780,11 +2107,17 @@ async def process_download(client, message, url, url_id, format_id, user_id, can
                         width=sample_metadata["width"],
                         height=sample_metadata["height"]
                     )
-            
+
             # Final completion message
-            total_size_str = format_size(sum(os.path.getsize(path) for path in file_paths))
-            total_duration_str = format_time(original_metadata["duration"]) if original_metadata["duration"] else "Unknown"
-            
+            total_size_str = format_size(
+                sum(os.path.getsize(path) for path in file_paths)
+            )
+
+            total_duration_str = (
+                format_time(original_metadata["duration"])
+                if original_metadata["duration"] else "Unknown"
+            )
+
             await message.edit(
                 f"✅ **Download and upload completed!**\n\n"
                 f"**Title:** {title}\n"
@@ -1793,46 +2126,48 @@ async def process_download(client, message, url, url_id, format_id, user_id, can
                 f"**Duration:** {total_duration_str}\n"
                 f"**Parts:** {len(file_paths)}"
             )
-            
-            # Update URL status
+
             await db.update_url_status(url_id, "completed")
-            
-            # Clean up files
-            cleanup_files = []
+
+            # Cleanup files
+            cleanup_file_list = []
+
             if file_path and os.path.exists(file_path):
-                cleanup_files.append(file_path)
+                cleanup_file_list.append(file_path)
+
             for part_path in file_paths:
                 if part_path != file_path and os.path.exists(part_path):
-                    cleanup_files.append(part_path)
-            if generated_thumbnails:
-                for thumb in generated_thumbnails:
-                    if os.path.exists(thumb):
-                        cleanup_files.append(thumb)
-            if screenshots:
-                for ss in screenshots:
-                    if os.path.exists(ss):
-                        cleanup_files.append(ss)
+                    cleanup_file_list.append(part_path)
+
+            for thumb in generated_thumbnails:
+                if thumb and os.path.exists(thumb):
+                    cleanup_file_list.append(thumb)
+
+            for ss in screenshots:
+                if ss and os.path.exists(ss):
+                    cleanup_file_list.append(ss)
+
             if sample_path and os.path.exists(sample_path):
-                cleanup_files.append(sample_path)
-            
-            # Cleanup
-            yt_helper.cleanup_files(cleanup_files)
-        
+                cleanup_file_list.append(sample_path)
+
+            yt_helper.cleanup_files(cleanup_file_list)
+
         except Exception as e:
             logger.error(f"Error in process_download: {e}")
-            await message.edit(f"❌ An error occurred: {str(e)}")
-            
-            # Update URL status
+
+            await message.edit(
+                f"❌ An error occurred: {str(e)}"
+            )
+
             await db.update_url_status(url_id, "failed")
-        
+
         finally:
-            # Clean up
             if url_id in active_downloads:
                 del active_downloads[url_id]
 
     except Exception as e:
         logger.error(f"Unexpected error: {e}")
-            
+
 
 # Cleanup function to remove temporary files
 def cleanup_files(file_paths):
@@ -1844,26 +2179,27 @@ def cleanup_files(file_paths):
         except Exception as e:
             logger.error(f"Error removing file {file_path}: {e}")
 
+
 # Main function
 async def main():
     await app.start()
     logger.info("Bot started")
-    
+
     try:
-        # Keep the bot running
         await idle()
     finally:
         await app.stop()
         db.close()
         logger.info("Bot stopped")
 
+
 if __name__ == "__main__":
     from pyrogram import idle
-    
-    # Set up async event loop
+
     loop = asyncio.get_event_loop()
-    
+
     try:
         loop.run_until_complete(main())
     except KeyboardInterrupt:
         logger.info("Bot stopped by user")
+            
