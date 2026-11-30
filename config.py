@@ -8,7 +8,7 @@ load_dotenv()
 # Bot Configuration
 API_ID = 25800893
 API_HASH = "6ccc441e2cbd1ef33ee523fd2349758b"
-BOT_TOKEN = "8114598126:AAHKYsHwJEIB66LbCAHRyBYuPGa5SgxCWjA"
+BOT_TOKEN = "9039849726:AAGooVtXPbsAs93Kjn0gDLZ68MVXS3U6gLQ"
 
 # Admin Configuration
 ADMINS = [7969019802, 6403142441]
@@ -18,6 +18,9 @@ ADDITIONAL_IDS = [6403142441]
 
 # Remove duplicates
 ADMINS = list(set(ADMINS + ADDITIONAL_IDS))
+
+# Dump Channel Configuration
+DUMP_CHAT_ID = -1002627919828
 
 PAID_USERS = []
 
