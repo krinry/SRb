@@ -272,7 +272,7 @@ async def help_command(client, message):
         "/clearthumbnail - Remove custom thumbnail\n"
         "/caption - Set custom caption (Send with your caption text)\n"
         "/clearcaption - Remove custom caption\n"
-        "/record <m3u8_url> <HH:MM:SS> - Record M3U8 (Admins/Paid only)\n\n"
+        "/record <m3u8_url> <HH:MM:SS> <title> - Record M3U8 (Admins/Paid only)\n\n"
         "Just Send Thumbnail to save it\n\n"
         "**How to use:**\n"
         "Simply send a valid URL, and I'll fetch the available formats for you to download.",
@@ -851,9 +851,8 @@ async def url_handler(client, message):
 
 
 # ---------------------------------------------------------------------------
-# /record <m3u8_url> <HH:MM:SS>
-# Recording is available ONLY to admins and active paid users.
-# Example: /record https://example.com/live/index.m3u8 00:00:10
+# /record <m3u8_url> <HH:MM:SS> <title>
+# Admins and active paid users only.
 # ---------------------------------------------------------------------------
 
 def parse_record_duration(value):
@@ -863,9 +862,9 @@ def parse_record_duration(value):
         seconds = int(value)
     else:
         parts = value.split(":")
-        if len(parts) not in (2, 3) or not all(p.isdigit() for p in parts):
+        if len(parts) not in (2, 3) or not all(part.isdigit() for part in parts):
             raise ValueError("Use HH:MM:SS, MM:SS, or seconds.")
-        nums = [int(p) for p in parts]
+        nums = [int(part) for part in parts]
         if len(nums) == 3:
             hours, minutes, secs = nums
             if minutes > 59 or secs > 59:
@@ -882,6 +881,58 @@ def parse_record_duration(value):
     if seconds > 6 * 60 * 60:
         raise ValueError("Maximum recording duration is 06:00:00.")
     return seconds
+
+
+def safe_record_title(title):
+    """Make a user-supplied title safe for a filename and Telegram caption."""
+    title = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", title).strip(" ._-")
+    title = re.sub(r"\s+", " ", title)
+    return (title[:100] or "M3U8 Recording")
+
+
+def get_ffmpeg_cookie_header(stream_url):
+    """Read Netscape cookie jars beside main.py and build a host-matched header."""
+    from urllib.parse import urlparse
+
+    host = (urlparse(stream_url).hostname or "").lower()
+    if not host:
+        return None
+
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    cookie_names = (
+        "cookies.txt", "youtube.cookies.txt", "Vimeo.cookies.txt",
+        "Dailymotion.cookies.txt", "bilibili.cookies.txt"
+    )
+    cookie_paths = [os.path.join(base_dir, name) for name in cookie_names]
+    cookie_paths += [os.path.join(base_dir, "cookies", name) for name in cookie_names]
+
+    pairs = {}
+    for cookie_path in cookie_paths:
+        if not os.path.isfile(cookie_path):
+            continue
+        try:
+            with open(cookie_path, "r", encoding="utf-8", errors="ignore") as cookie_file:
+                for raw_line in cookie_file:
+                    line = raw_line.strip()
+                    if not line or line.startswith("#") and not line.startswith("#HttpOnly_"):
+                        continue
+                    if line.startswith("#HttpOnly_"):
+                        line = line[len("#HttpOnly_"):]
+                    fields = line.split("\t")
+                    if len(fields) < 7:
+                        continue
+                    domain, _include_subdomains, _path, _secure, _expiry, name, value = fields[:7]
+                    domain = domain.lstrip(".").lower()
+                    if host == domain or host.endswith("." + domain):
+                        if name and value:
+                            pairs[name] = value
+        except OSError:
+            logger.warning("Could not read cookie file: %s", cookie_path)
+
+    if not pairs:
+        return None
+    # FFmpeg's HTTP cookies option accepts Set-Cookie-style cookie strings.
+    return "; ".join(f"{name}={value}" for name, value in pairs.items()) + ";"
 
 
 @app.on_message(filters.command("record") & filters.private)
@@ -901,42 +952,40 @@ async def record_m3u8_command(client, message):
 
     is_admin = user_id in ADMINS
     is_paid = bool(user_data.get("is_paid", False)) or user_id in PAID_USERS
-
-    # Accept datetime or ISO date strings; handle timezone-aware values safely.
     expiry = user_data.get("paid_expiry")
     if is_paid and expiry:
         try:
             if isinstance(expiry, str):
-                expiry = datetime.datetime.fromisoformat(
-                    expiry.replace("Z", "+00:00")
-                )
-            now = datetime.datetime.now(
-                expiry.tzinfo if getattr(expiry, "tzinfo", None) else None
-            )
+                expiry = datetime.datetime.fromisoformat(expiry.replace("Z", "+00:00"))
+            now = datetime.datetime.now(expiry.tzinfo if getattr(expiry, "tzinfo", None) else None)
             if expiry <= now:
                 is_paid = False
         except (TypeError, ValueError):
-            logger.warning("Unrecognized paid_expiry value for user %s: %r", user_id, expiry)
+            logger.warning("Could not parse paid expiry for user %s: %r", user_id, expiry)
+            is_paid = False
 
     if not (is_admin or is_paid):
         await message.reply_text(
             "⛔ **Access Denied!**\n\n"
-            "The /record command is available only to Admins and Paid Users."
+            "The /record command is available only to Admins and active Paid Users."
         )
         return
 
-    if len(message.command) != 3:
+    # Keep the full remaining text as the recording title.
+    command_text = message.text or ""
+    parts = command_text.split(None, 3)
+    if len(parts) < 4:
         await message.reply_text(
-            "**Usage:**\n"
-            "`/record <m3u8_url> <HH:MM:SS>`\n\n"
-            "**Example:**\n"
-            "`/record https://example.com/live/index.m3u8 00:10:00`"
+            "**Usage:**\n`/record <m3u8_url> <HH:MM:SS> <title>`\n\n"
+            "**Example:**\n`/record https://example.com/live/index.m3u8 00:10:00 My Recording Title`"
         )
         return
 
-    stream_url = message.command[1].strip()
+    stream_url = parts[1].strip()
+    duration_text = parts[2].strip()
+    title = safe_record_title(parts[3])
     try:
-        record_seconds = parse_record_duration(message.command[2])
+        record_seconds = parse_record_duration(duration_text)
     except ValueError as exc:
         await message.reply_text(f"❌ {exc}")
         return
@@ -945,126 +994,121 @@ async def record_m3u8_command(client, message):
         await message.reply_text("❌ Please provide a valid HTTP/HTTPS M3U8 URL.")
         return
 
-    # Use a separate key so this recording does not collide with URL download IDs.
     record_key = f"record:{user_id}"
     if record_key in active_downloads or user_id in active_downloads:
         await message.reply_text("⚠️ You already have an active download/recording. Please wait.")
         return
 
-    record_id = str(uuid.uuid4())
     output_dir = os.path.join(DOWNLOAD_PATH, "recordings")
     os.makedirs(output_dir, exist_ok=True)
+    record_id = uuid.uuid4().hex[:8]
+    output_path = os.path.join(output_dir, f"{title}_{user_id}_{record_id}.mp4")
 
-    # Matroska accepts a wider range of live-stream codecs when stream-copying.
-    output_path = os.path.join(
-        output_dir, f"record_{user_id}_{record_id[:8]}.mkv"
-    )
-
+    cookie_header = get_ffmpeg_cookie_header(stream_url)
     status = await message.reply_text(
         "🔴 **Recording started**\n\n"
-        f"⏱️ Duration: `{message.command[2]}`\n"
-        "Please wait while the M3U8 stream is recorded..."
+        f"🎬 Title: `{title}`\n"
+        f"⏱️ Duration: `{duration_text}`\n"
+        f"🍪 Cookie file: {'Found' if cookie_header else 'Not found / not needed'}\n\n"
+        "Please wait while FFmpeg records the stream..."
     )
 
     cancel_event = asyncio.Event()
     active_downloads[record_key] = cancel_event
-
+    process = None
     try:
         def run_ffmpeg_recording():
             command = [
-                "ffmpeg",
-                "-y",
-                "-nostdin",
-                "-hide_banner",
-                "-loglevel", "error",
-                "-reconnect", "1",
-                "-reconnect_streamed", "1",
-                "-reconnect_delay_max", "5",
-                "-rw_timeout", "20000000",
-                "-i", stream_url,
-                "-t", str(record_seconds),
-                "-map", "0:v?",
-                "-map", "0:a?",
-                "-c", "copy",
-                "-avoid_negative_ts", "make_zero",
+                "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "warning",
+                "-reconnect", "1", "-reconnect_streamed", "1",
+                "-reconnect_delay_max", "5", "-rw_timeout", "20000000",
+            ]
+            if cookie_header:
+                command += ["-cookies", cookie_header]
+            command += [
+                "-i", stream_url, "-t", str(record_seconds),
+                "-map", "0:v?", "-map", "0:a?",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                "-c:a", "aac", "-b:a", "128k",
+                "-max_muxing_queue_size", "1024", "-movflags", "+faststart",
                 output_path,
             ]
-            return subprocess.run(
-                command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=record_seconds + 300,
-                check=True,
-            )
+            proc = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            started = time.monotonic()
+            while proc.poll() is None:
+                if cancel_event.is_set():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    raise InterruptedError("Recording cancelled by user.")
+                if time.monotonic() - started > record_seconds + 300:
+                    proc.kill()
+                    raise subprocess.TimeoutExpired(command, record_seconds + 300)
+                time.sleep(1)
+            stderr = proc.stderr.read() if proc.stderr else ""
+            if proc.returncode != 0:
+                raise subprocess.CalledProcessError(proc.returncode, command, stderr=stderr)
+            return True
 
         await asyncio.to_thread(run_ffmpeg_recording)
 
         if cancel_event.is_set():
             await status.edit_text("⏹️ Recording cancelled.")
             return
-
         if not os.path.isfile(output_path) or os.path.getsize(output_path) < 1024:
             await status.edit_text(
-                "❌ **Recording failed.**\n\n"
-                "The M3U8 stream may be offline, protected, or inaccessible."
+                "❌ **Recording failed.**\n\nThe stream returned no usable media. "
+                "It may be offline, protected, or require different request headers/cookies."
             )
             return
 
         file_size = os.path.getsize(output_path)
         await status.edit_text(
             "✅ **Recording complete!**\n\n"
-            f"📦 Size: {format_size(file_size)}\n"
+            f"🎬 Title: `{title}`\n"
+            f"📦 Size: `{format_size(file_size)}`\n"
             "📤 Uploading to your chat and dump channel..."
         )
 
         metadata = await extract_video_metadata(output_path)
         caption = (
-            "🎬 **M3U8 Recording**\n"
-            f"⏱️ Requested duration: {message.command[2]}\n"
-            f"👤 Recorded by: {message.from_user.mention}"
+            f"🎬 **{title}**\n"
+            f"⏱️ Requested duration: {duration_text}\n"
+            f"👤 Recorded by: {message.from_user.mention}\n"
+            "\nPowered by @ShitijRips"
         )
-
-        # The upload helper sends the file to the user and creates a dump backup.
         await upload_file_with_progress(
-            client=client,
-            message=status,
-            file_path=output_path,
-            chat_id=user_id,
-            caption=caption,
-            upload_mode="video",
-            thumb=None,
-            duration=metadata.get("duration") or record_seconds,
-            width=metadata.get("width"),
-            height=metadata.get("height"),
+            client=client, message=status, file_path=output_path,
+            chat_id=user_id, caption=caption, upload_mode="video",
+            thumb=None, duration=metadata.get("duration") or record_seconds,
+            width=metadata.get("width"), height=metadata.get("height")
         )
-
         await status.edit_text(
-            "✅ **Recording uploaded successfully!**\n\n"
-            f"📦 Size: {format_size(file_size)}\n"
-            "📁 Dump-channel backup was attempted."
+            "✅ **Recording uploaded to your Telegram chat!**\n\n"
+            f"🎬 Title: `{title}`\n"
+            f"📦 Size: `{format_size(file_size)}`\n"
+            "📁 Dump-channel backup upload was attempted; check bot logs if it is missing."
         )
 
+    except InterruptedError:
+        await status.edit_text("⏹️ Recording cancelled.")
     except subprocess.TimeoutExpired:
         logger.error("FFmpeg recording timed out for user %s", user_id)
-        await status.edit_text(
-            "❌ Recording timed out. Try a shorter duration or check the stream."
-        )
+        await status.edit_text("❌ Recording timed out. Check the stream or try a shorter duration.")
     except subprocess.CalledProcessError as exc:
         error_text = (exc.stderr or str(exc))[-1800:]
         logger.error("M3U8 recording failed for user %s: %s", user_id, error_text)
         await status.edit_text(
             "❌ **Recording failed.**\n\n"
-            "FFmpeg could not read this stream. Check that the M3U8 link is live "
-            "and accessible, then try again.\n\n"
+            "FFmpeg could not read/convert this stream. Check that the M3U8 URL is live and "
+            "that its cookie file is a valid Netscape cookies.txt file.\n\n"
             f"**FFmpeg:** `{error_text[-700:]}`"
         )
     except FileNotFoundError:
         logger.exception("FFmpeg executable not found")
-        await status.edit_text(
-            "❌ FFmpeg is not installed or is not available in PATH. "
-            "Install FFmpeg and restart the bot."
-        )
+        await status.edit_text("❌ FFmpeg is not installed or is not available in PATH.")
     except Exception as exc:
         logger.exception("Unexpected /record error")
         try:
@@ -1076,7 +1120,7 @@ async def record_m3u8_command(client, message):
         try:
             if os.path.exists(output_path):
                 os.remove(output_path)
-        except Exception as cleanup_error:
+        except OSError as cleanup_error:
             logger.warning("Could not remove recording file: %s", cleanup_error)
 
 
@@ -1223,7 +1267,7 @@ async def callback_handler(client, callback_query):
             "/clearthumbnail - Remove custom thumbnail\n"
             "/caption - Set custom caption (Send with your caption text)\n"
             "/clearcaption - Remove custom caption\n"
-            "/record <m3u8_url> <HH:MM:SS> - Record M3U8 (Admins/Paid only)\n\n"
+            "/record <m3u8_url> <HH:MM:SS> <title> - Record M3U8 (Admins/Paid only)\n\n"
             "Just Send Thumbnail to save thumbnail"
             "**How to use:**\n"
             "Simply send a valid URL, and I'll fetch the available formats for you to download.",
